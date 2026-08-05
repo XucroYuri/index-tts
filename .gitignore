@@ -38,5 +38,4 @@ desktop.ini
 /examples/*.wav
 /tests/sample_prompt.wav
 
-.claude
 .memsearch

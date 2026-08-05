@@ -39,3 +39,10 @@ desktop.ini
 /tests/sample_prompt.wav
 
 .memsearch
+
+# Tool state (not project artifacts)
+.omc/sessions/
+.omc/state/
+.omc/project-memory.json
+.claude/
+!.claude/settings.json

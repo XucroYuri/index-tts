@@ -33,7 +33,7 @@ def _cmd_download(args):
         print(f">> Main model files already present in {model_dir}.")
 
     from indextts.utils.model_download import ensure_config_available
-    ensure_config_available(model_dir)
+    ensure_config_available(model_dir, version="1")
 
     print(f">> IndexTTS models downloaded successfully.")
 
@@ -52,7 +52,7 @@ def _cmd_infer(args):
         from indextts.utils.model_download import ensure_config_available
         config_dir = os.path.dirname(requested_config) or "."
         try:
-            ensure_config_available(config_dir)
+            ensure_config_available(config_dir, version="1")
         except Exception as e:
             print(f"Failed to download config.yaml: {e}")
         downloaded_config = os.path.join(config_dir, "config.yaml")

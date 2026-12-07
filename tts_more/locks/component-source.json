@@ -1,6 +1,6 @@
 {
   "upstream_repository": "https://github.com/XucroYuri/index-tts.git",
-  "branch": "main",
+  "branch": "master",
   "worker_module": "tts_more_worker.indextts:app",
   "python": "3.11.9",
   "port": 9881,

@@ -587,7 +587,7 @@ if ($null -ne $config.PSObject.Properties['submodules']) {
     }
 }
 
-$excluded = @(".git", ".venv", "runtime", "data", "artifacts", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+$excluded = @(".git", ".venv", "runtime", "data", "artifacts", "checkpoints_2", "checkpoints_2.5", "checkpoints_25", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 $recursiveExcluded = @(".git", ".venv", "artifacts", "cache", ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 $excludedFiles = @(".env", ".env.local")
 $GuideFileName = [string]::Concat([char]0x4F7F, [char]0x7528, [char]0x8BF4, [char]0x660E, "-", [char]0x5148, [char]0x770B, [char]0x8FD9, [char]0x91CC, ".txt")

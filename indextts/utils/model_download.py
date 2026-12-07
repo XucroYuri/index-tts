@@ -80,14 +80,85 @@ def _download_single_file(repo_id: str, filename: str, local_path: str) -> str:
     return local_path
 
 
-def ensure_config_available(model_dir: str) -> None:
+_VERSION_TO_REPO = {
+    "1": "IndexTeam/IndexTTS",
+    "2": "IndexTeam/IndexTTS-2",
+    "2.5": "IndexTeam/IndexTTS-2.5",
+}
+_WEBUI_VERSIONS = ("2", "2.5")
+
+
+def _checkpoint_version(model_dir: str) -> str | None:
+    versions = set()
+    if os.path.isfile(os.path.join(model_dir, "bpe.model")):
+        versions.add("2")
+    if any(os.path.isfile(os.path.join(model_dir, filename)) for filename in (
+        "codec.pth", "multilingual_zh_ja_yue_char_del.tiktoken",
+    )):
+        versions.add("2.5")
+
+    config_path = os.path.join(model_dir, "config.yaml")
+    if os.path.isfile(config_path):
+        import yaml
+
+        try:
+            with open(config_path, encoding="utf-8-sig") as config_file:
+                config = yaml.safe_load(config_file)
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise ValueError(f"Unable to read {config_path}: {exc}") from exc
+        if isinstance(config, dict):
+            version = str(config.get("version"))
+            version = {"1.0": "1", "2.0": "2"}.get(version, version)
+            if version in _VERSION_TO_REPO:
+                # IndexTTS v1 also uses bpe.model.
+                if version == "1":
+                    versions.discard("2")
+                versions.add(version)
+
+    if len(versions) > 1:
+        raise ValueError(f"{model_dir} contains checkpoints for multiple IndexTTS versions.")
+    return next(iter(versions), None)
+
+
+def resolve_webui_model(version: str | None, model_dir: str | None) -> tuple[str, str]:
+    """Choose a model directory without mixing checkpoints from different releases."""
+    if model_dir is None:
+        default_dir = "./checkpoints"
+        if version is None:
+            detected = _checkpoint_version(default_dir)
+            if detected in _WEBUI_VERSIONS:
+                return detected, default_dir
+            version = "2.5"
+
+        version_dir = f"./checkpoints_{version}"
+        candidates = [version_dir]
+        if version == "2.5":
+            candidates.append("./checkpoints_25")
+        model_dir = next((path for path in candidates if os.path.isdir(path)), None)
+        if model_dir is None:
+            detected = _checkpoint_version(default_dir)
+            model_dir = default_dir if detected in (None, version) else version_dir
+
+    detected = _checkpoint_version(model_dir)
+    if detected is not None and (detected not in _WEBUI_VERSIONS or version not in (None, detected)):
+        raise ValueError(f"{model_dir} contains IndexTTS-{detected} checkpoints. Choose a matching --model_dir.")
+    return version or detected or "2.5", model_dir
+
+
+def ensure_config_available(model_dir: str, version: str = "2") -> None:
     """Download only ``config.yaml`` if it is missing from *model_dir*."""
+    if version not in _VERSION_TO_REPO:
+        supported = ", ".join(sorted(_VERSION_TO_REPO))
+        raise ValueError(
+            f"Unsupported model version {version!r}. Supported versions: {supported}"
+        )
     model_dir = model_dir or "."
     config_path = os.path.join(model_dir, "config.yaml")
     if os.path.isfile(config_path):
         return
     print(f">> config.yaml not found in {model_dir}, downloading...")
-    _download_single_file("IndexTeam/IndexTTS-2", "config.yaml", config_path)
+    repo_id = _VERSION_TO_REPO[version]
+    _download_single_file(repo_id, "config.yaml", config_path)
     print(">> config.yaml downloaded.")
 
 
@@ -139,7 +210,7 @@ def _locate_snapshot(repo_id: str, local_cache_dir: str) -> str | None:
     return None
 
 
-def ensure_models_available(model_dir: str, bigvgan_repo: str = _BIGVGAN_REPO) -> dict:
+def ensure_models_available(model_dir: str, bigvgan_repo: str = _BIGVGAN_REPO, *, version: str = "2") -> dict:
     """
     Download all auxiliary models to ``{model_dir}/hf_cache/`` if missing.
 
@@ -151,7 +222,7 @@ def ensure_models_available(model_dir: str, bigvgan_repo: str = _BIGVGAN_REPO) -
 
     Returns a dict of local paths:
         - ``w2v_bert``: directory containing w2v-bert-2.0 model
-        - ``semantic_codec``: path to semantic_codec/model.safetensors
+        - ``semantic_codec``: path to semantic_codec/model.safetensors (IndexTTS-2)
         - ``campplus``: path to campplus_cn_common.bin
         - ``bigvgan``: directory containing config.json + bigvgan_generator.pt
     """
@@ -187,6 +258,8 @@ def ensure_models_available(model_dir: str, bigvgan_repo: str = _BIGVGAN_REPO) -
             "CAMPPlus",
         ),
     ):
+        if version == "2.5" and key == "semantic_codec":
+            continue
         if not os.path.isfile(local_file):
             old_snapshot = _locate_snapshot(repo_id, cache_dir)
             old_file = os.path.join(old_snapshot, *remote_file.split("/")) if old_snapshot else None

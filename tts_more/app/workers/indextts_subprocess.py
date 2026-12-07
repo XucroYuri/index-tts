@@ -65,6 +65,7 @@ class IndexTTSSubprocessAdapter:
             use_fp16=os.environ.get("TTS_MORE_INDEXTTS_FP16", "0") == "1",
             use_deepspeed=os.environ.get("TTS_MORE_INDEXTTS_DEEPSPEED", "0") == "1",
             use_cuda_kernel=os.environ.get("TTS_MORE_INDEXTTS_CUDA_KERNEL", "0") == "1",
+            use_qwen_emo=True,
         )
         return self._resident_tts
 

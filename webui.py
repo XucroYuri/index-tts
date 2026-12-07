@@ -24,14 +24,25 @@ parser = argparse.ArgumentParser(
 parser.add_argument("--verbose", action="store_true", default=False, help="Enable verbose mode")
 parser.add_argument("--port", type=int, default=7860, help="Port to run the web UI on")
 parser.add_argument("--host", type=str, default="0.0.0.0", help="Host to run the web UI on")
-parser.add_argument("--model_dir", type=str, default="./checkpoints", help="Model checkpoints directory")
+parser.add_argument("--model_dir", type=str, help="Model checkpoints directory")
+parser.add_argument("--version", type=str, choices=["2", "2.5"], help="Model version to use (auto-detect by default)")
 parser.add_argument("--fp16", action="store_true", default=False, help="Use FP16 for inference if available")
 parser.add_argument("--deepspeed", action="store_true", default=False, help="Use DeepSpeed to accelerate if available")
 parser.add_argument("--cuda_kernel", action="store_true", default=False, help="Use CUDA kernel for inference if available")
 parser.add_argument("--accel", action="store_true", default=False, help="Use GPT2 acceleration engine if available")
 parser.add_argument("--torch_compile", action="store_true", default=False, help="Use torch.compile to optimize s2mel if available")
+parser.add_argument("--qwen_emo", action="store_true", default=False, help="Load QwenEmotion even on a low-VRAM GPU, where it is skipped by default")
 parser.add_argument("--gui_seg_tokens", type=int, default=120, help="GUI: Max tokens per generation segment")
+parser.add_argument("--share", action="store_true", default=False, help="Enable the sharing mode of Gradio WebUI for easier use on platforms such as Colab.")
+
 cmd_args = parser.parse_args()
+
+from indextts.utils.model_download import ensure_config_available, resolve_webui_model
+
+try:
+    cmd_args.version, cmd_args.model_dir = resolve_webui_model(cmd_args.version, cmd_args.model_dir)
+except ValueError as exc:
+    parser.error(str(exc))
 
 # Validate optional acceleration dependencies early, so missing extras fail
 # at startup instead of halfway through inference.
@@ -50,21 +61,30 @@ if cmd_args.accel:
 if cmd_args.torch_compile:
     _require_optional_extra("torch_compile", "triton", "uv sync --extra torch_compile")
 
-required_files = [
-    "bpe.model",
-    "gpt.pth",
-    "s2mel.pth",
-    "wav2vec2bert_stats.pt",
-]
+REQUIRED_FILES = {
+    "2": ["bpe.model", "gpt.pth", "s2mel.pth", "wav2vec2bert_stats.pt"],
+    "2.5": [
+        "gpt.pth",
+        "s2mel.pth",
+        "codec.pth",
+        "multilingual_zh_ja_yue_char_del.tiktoken",
+        "wav2vec2bert_stats.pt",
+    ],
+}
+MODEL_REPO = {
+    "2": "IndexTeam/IndexTTS-2",
+    "2.5": "IndexTeam/IndexTTS-2.5",
+}
+required_files = REQUIRED_FILES[cmd_args.version]
 missing = [f for f in required_files if not os.path.exists(os.path.join(cmd_args.model_dir, f))]
 if missing:
     print(
-        f"Model directory {cmd_args.model_dir} is incomplete (missing: {', '.join(missing)}). "
-        "Downloading IndexTTS-2 model..."
+        f"Model directory {cmd_args.model_dir} is incomplete for v{cmd_args.version} "
+        f"(missing: {', '.join(missing)}). Downloading {MODEL_REPO[cmd_args.version]}..."
     )
     from indextts.utils.model_download import snapshot_download
     try:
-        snapshot_download("IndexTeam/IndexTTS-2", local_dir=cmd_args.model_dir)
+        snapshot_download(MODEL_REPO[cmd_args.version], local_dir=cmd_args.model_dir)
     except Exception as e:
         print(f"Failed to download model to {cmd_args.model_dir}: {e}")
         sys.exit(1)
@@ -74,18 +94,23 @@ if missing:
         sys.exit(1)
     print("Model downloaded successfully.")
 
-from indextts.utils.model_download import ensure_config_available
 try:
-    ensure_config_available(cmd_args.model_dir)
+    ensure_config_available(cmd_args.model_dir, version=cmd_args.version)
 except Exception as e:
     print(f"Failed to download config.yaml: {e}")
     sys.exit(1)
 
+IS_V25 = cmd_args.version == "2.5"
+
 import gradio as gr
-from indextts.infer_v2 import IndexTTS2
 from indextts.utils.examples_downloader import ensure_examples_available
 from indextts.utils.presets import list_presets, save_preset, load_preset, delete_preset
 from tools.i18n.i18n import I18nAuto
+
+if IS_V25:
+    from indextts.infer_v2_5 import IndexTTS2
+else:
+    from indextts.infer_v2 import IndexTTS2
 
 i18n = I18nAuto(language="Auto")
 MODE = 'local'
@@ -93,17 +118,54 @@ MODE = 'local'
 # Download example audio files if missing
 ensure_examples_available()
 
+LOW_VRAM_THRESHOLD_GB = 10.0
+
+
+def detect_vram_gb():
+    import torch
+
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+
+
+_vram_gb = detect_vram_gb()
+LOW_VRAM = _vram_gb is not None and _vram_gb < LOW_VRAM_THRESHOLD_GB
+
+HALF_PRECISION = cmd_args.fp16 or LOW_VRAM
+LOAD_QWEN_EMO = cmd_args.qwen_emo or not LOW_VRAM
+
+if LOW_VRAM:
+    print(
+        f">> {_vram_gb:.1f} GB VRAM detected (< {LOW_VRAM_THRESHOLD_GB:.0f} GB): "
+        "enabling half precision"
+        + ("" if LOAD_QWEN_EMO else " and skipping QwenEmotion")
+    )
+    if not LOAD_QWEN_EMO:
+        print(">> Emotion control from a text description is unavailable; pass --qwen_emo to force it.")
+
+
 def build_tts(use_accel=False, use_torch_compile=False):
     """Build an IndexTTS2 instance with the requested acceleration options."""
-    return IndexTTS2(
+    import torch
+
+    kwargs = dict(
         model_dir=cmd_args.model_dir,
         cfg_path=os.path.join(cmd_args.model_dir, "config.yaml"),
-        use_fp16=cmd_args.fp16,
         use_deepspeed=cmd_args.deepspeed,
         use_cuda_kernel=cmd_args.cuda_kernel,
         use_accel=use_accel,
         use_torch_compile=use_torch_compile,
+        use_qwen_emo=LOAD_QWEN_EMO,
     )
+    if IS_V25:
+        use_bf16 = HALF_PRECISION and torch.cuda.is_bf16_supported()
+        if HALF_PRECISION and not use_bf16:
+            print(">> BF16 is not supported on this device, falling back to full precision.")
+        kwargs["use_bf16"] = use_bf16
+    else:
+        kwargs["use_fp16"] = HALF_PRECISION
+    return IndexTTS2(**kwargs)
 
 
 tts = build_tts(use_accel=cmd_args.accel, use_torch_compile=cmd_args.torch_compile)
@@ -117,6 +179,7 @@ EMO_CHOICES_ALL = [i18n("与音色参考音频相同"),
                 i18n("使用情感向量控制"),
                 i18n("使用情感描述文本控制")]
 EMO_CHOICES_OFFICIAL = EMO_CHOICES_ALL[:-1]  # skip experimental features
+EMO_CHOICES_EXPERIMENTAL = EMO_CHOICES_ALL if LOAD_QWEN_EMO else EMO_CHOICES_OFFICIAL
 
 os.makedirs("outputs/tasks",exist_ok=True)
 os.makedirs("prompts",exist_ok=True)
@@ -134,7 +197,7 @@ with open("examples/cases.jsonl", "r", encoding="utf-8") as f:
         else:
             emo_audio_path = None
 
-        example_cases.append([os.path.join("examples", example.get("prompt_audio", "sample_prompt.wav")),
+        case = [os.path.join("examples", example.get("prompt_audio", "sample_prompt.wav")),
                               EMO_CHOICES_ALL[example.get("emo_mode",0)],
                               example.get("text"),
                              emo_audio_path,
@@ -148,10 +211,14 @@ with open("examples/cases.jsonl", "r", encoding="utf-8") as f:
                              example.get("emo_vec_6",0),
                              example.get("emo_vec_7",0),
                              example.get("emo_vec_8",0),
-                             ])
+                             ]
+        # v2.5 needs the language per-example so ja/es/ar demos auto-select it
+        if IS_V25:
+            case.append(example.get("lang", "ZH"))
+        example_cases.append(case)
 
 def get_example_cases(include_experimental = False):
-    if include_experimental:
+    if include_experimental and LOAD_QWEN_EMO:
         return example_cases  # show every example
 
     # exclude emotion control mode 3 (emotion from text description)
@@ -159,7 +226,7 @@ def get_example_cases(include_experimental = False):
 
 def format_glossary_markdown():
     """将词汇表转换为Markdown表格格式"""
-    if not tts.normalizer.term_glossary:
+    if IS_V25 or not hasattr(tts, 'normalizer') or not tts.normalizer.term_glossary:
         return i18n("暂无术语")
 
     lines = [f"| {i18n('术语')} | {i18n('中文读法')} | {i18n('英文读法')} |"]
@@ -241,7 +308,11 @@ def on_preset_save(
     name = name.strip() if name else ""
     if not name:
         gr.Warning(i18n("预设名称不能为空"))
-        return gr.update()
+        # Callers index this result (`confirm_save_preset_from_modal` reads
+        # `result[0]`/`result[1]`), so EVERY path has to return two updates. A bare
+        # `gr.update()` is gradio's "skip" sentinel -- a plain dict -- and indexing
+        # it raises `KeyError: 0`.
+        return gr.update(), gr.update()
 
     data = _build_preset_data(
         emo_control_method, emo_weight,
@@ -270,14 +341,21 @@ def on_preset_save(
 
 
 def on_preset_load(name):
-    """Load a preset and return updates for all relevant UI components."""
+    """Load a preset and return updates for all relevant UI components.
+
+    The early-exit paths below return gradio's "skip" sentinel (a bare
+    `gr.update()`), NOT `{}`. This handler drives multi-output events, and gradio
+    wraps a lone non-tuple value into a one-element list, so an empty dict fails
+    its output-arity check with "didn't return enough output values". The
+    sentinel, by contrast, is expanded to skip every output.
+    """
     if not name:
-        return {}
+        return gr.update()
 
     data = load_preset(name)
     if data is None:
         gr.Warning(i18n("预设不存在"))
-        return {}
+        return gr.update()
 
     try:
         emo_method = int(data.get("emo_control_method", 0))
@@ -309,7 +387,12 @@ def on_preset_load(name):
             emo_vec = emo_vec[:8]
 
         # Update the radio choices when loading an experimental preset.
-        emo_choices = EMO_CHOICES_ALL if is_experimental else EMO_CHOICES_OFFICIAL
+        emo_choices = EMO_CHOICES_EXPERIMENTAL if is_experimental else EMO_CHOICES_OFFICIAL
+        if emo_method >= len(emo_choices):
+            gr.Warning(i18n("该预设使用了情感描述文本控制，当前显存不足未加载该模型，已重置为默认方式"))
+            emo_method = 0
+            is_experimental = False
+            emo_choices = EMO_CHOICES_OFFICIAL
 
         return {
             experimental_checkbox: gr.update(value=is_experimental),
@@ -341,7 +424,7 @@ def on_preset_load(name):
         }
     except Exception as e:
         gr.Error(f"{i18n('加载预设失败')}: {e}")
-        return {}
+        return gr.update()
 
 
 def on_preset_delete(name):
@@ -563,10 +646,12 @@ def close_save_preset_modal():
 
 
 def gen_single(emo_control_method,prompt, text,
+               lang_choice,
                emo_ref_path, emo_weight,
                vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
                emo_text,emo_random,
                max_text_tokens_per_segment=120,
+               duration_factor=1.0,
                 *args, progress=gr.Progress()):
     output_path = None
     if not output_path:
@@ -606,14 +691,20 @@ def gen_single(emo_control_method,prompt, text,
         emo_text = None
 
     print(f"Emo control mode:{emo_control_method},weight:{emo_weight},vec:{vec}")
-    output = tts.infer(spk_audio_prompt=prompt, text=text,
-                       output_path=output_path,
-                       emo_audio_prompt=emo_ref_path, emo_alpha=emo_weight,
-                       emo_vector=vec,
-                       use_emo_text=(emo_control_method==3), emo_text=emo_text,use_random=emo_random,
-                       verbose=cmd_args.verbose,
-                       max_text_tokens_per_segment=int(max_text_tokens_per_segment),
-                       **kwargs)
+    infer_kwargs = dict(
+        spk_audio_prompt=prompt, text=text,
+        output_path=output_path,
+        emo_audio_prompt=emo_ref_path, emo_alpha=emo_weight,
+        emo_vector=vec,
+        use_emo_text=(emo_control_method==3), emo_text=emo_text, use_random=emo_random,
+        verbose=cmd_args.verbose,
+        max_text_tokens_per_segment=int(max_text_tokens_per_segment),
+        **kwargs,
+    )
+    if IS_V25:
+        infer_kwargs["lang"] = lang_choice or "ZH"
+        infer_kwargs["duration_factor"] = float(duration_factor)
+    output = tts.infer(**infer_kwargs)
     return gr.update(value=output,visible=True)
 
 def update_prompt_audio():
@@ -627,7 +718,7 @@ def create_experimental_warning_message():
     return create_warning_message(i18n('提示：此功能为实验版，结果尚不稳定，我们正在持续优化中。'))
 
 with gr.Blocks(
-    title="IndexTTS Demo",
+    title=f"IndexTTS-{cmd_args.version} Demo",
     css="""
         /* Make the voice reference audio upload area more compact. */
         #prompt_audio_compact .audio-container,
@@ -675,12 +766,13 @@ with gr.Blocks(
     """,
 ) as demo:
     mutex = threading.Lock()
-    gr.HTML('''
-    <h2><center>IndexTTS2: A Breakthrough in Emotionally Expressive and Duration-Controlled Auto-Regressive Zero-Shot Text-to-Speech</h2>
-<p align="center">
-<a href='https://arxiv.org/abs/2506.21619'><img src='https://img.shields.io/badge/ArXiv-2506.21619-red'></a>
-</p>
-    ''')
+    arxiv_id = "2601.03888" if IS_V25 else "2506.21619"
+    gr.HTML(f'''
+       <h2 style="text-align:center">IndexTTS-{cmd_args.version}</h2>
+   <p align="center">
+   <a href='https://arxiv.org/abs/{arxiv_id}'><img src='https://img.shields.io/badge/ArXiv-{arxiv_id}-red'></a>
+   </p>
+       ''')
 
     with gr.Tab(i18n("音频生成")):
         os.makedirs("prompts", exist_ok=True)
@@ -723,6 +815,24 @@ with gr.Blocks(
                     info=f"{i18n('当前模型版本')}{tts.model_version or '1.0'}",
                     lines=5,
                 )
+                if IS_V25:
+                    lang_dropdown = gr.Dropdown(
+                        choices=["ZH", "EN", "JA", "AR", "ES"],
+                        value="ZH",
+                        label=i18n("语言"),
+                    )
+                else:
+                    lang_dropdown = gr.State(value=None)
+                if IS_V25:
+                    duration_factor = gr.Slider(
+                        label=i18n("时长系数"), minimum=0.5, maximum=2.0, value=1.0, step=0.01,
+                        info=f'{i18n("快")} ← — {i18n("不变")} — → {i18n("慢")}',
+                        key="duration_factor",
+                    )
+                else:
+                    # Keep the shared callback input order stable without
+                    # exposing a v2.5-only control in the v2 WebUI.
+                    duration_factor = gr.State(value=1.0)
             with gr.Column(scale=1):
                 gen_button = gr.Button(
                     i18n("生成语音"), key="gen_button", interactive=True
@@ -733,7 +843,8 @@ with gr.Blocks(
 
         with gr.Row():
             experimental_checkbox = gr.Checkbox(label=i18n("显示实验功能"), value=False)
-            glossary_checkbox = gr.Checkbox(label=i18n("开启术语词汇读音"), value=tts.normalizer.enable_glossary)
+            _has_glossary = not IS_V25 and hasattr(tts, 'normalizer')
+            glossary_checkbox = gr.Checkbox(label=i18n("开启术语词汇读音"), value=tts.normalizer.enable_glossary if _has_glossary else False, visible=_has_glossary)
         with gr.Accordion(i18n("功能设置")):
             # 情感控制选项部分
             with gr.Row():
@@ -784,7 +895,7 @@ with gr.Blocks(
             emo_weight = gr.Slider(label=i18n("情感权重"), minimum=0.0, maximum=1.0, value=0.65, step=0.01)
 
         # 术语词汇表管理
-        with gr.Accordion(i18n("自定义术语词汇读音"), open=False, visible=tts.normalizer.enable_glossary) as glossary_accordion:
+        with gr.Accordion(i18n("自定义术语词汇读音"), open=False, visible=_has_glossary and tts.normalizer.enable_glossary) as glossary_accordion:
             gr.Markdown(i18n("自定义个别专业术语的读音"))
             with gr.Row():
                 with gr.Column(scale=1):
@@ -847,20 +958,24 @@ with gr.Blocks(
         # we must use `gr.Dataset` to support dynamic UI rewrites, since `gr.Examples`
         # binds tightly to UI and always restores the initial state of all components,
         # such as the list of available choices in emo_control_method.
-        example_table = gr.Dataset(label="Examples",
-            samples_per_page=20,
-            samples=get_example_cases(include_experimental=False),
-            type="values",
-            # these components are NOT "connected". it just reads the column labels/available
-            # states from them, so we MUST link to the "all options" versions of all components,
-            # such as `emo_control_method_all` (to be able to see EXPERIMENTAL text labels)!
-            components=[prompt_audio,
+        # these components are NOT "connected". it just reads the column labels/available
+        # states from them, so we MUST link to the "all options" versions of all components,
+        # such as `emo_control_method_all` (to be able to see EXPERIMENTAL text labels)!
+        example_components = [prompt_audio,
                         emo_control_method_all,  # important: support all mode labels!
                         input_text_single,
                         emo_upload,
                         emo_weight,
                         emo_text,
                         vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8]
+        # v2.5: append the language column so ja/es/ar examples auto-select it
+        if IS_V25:
+            example_components.append(lang_dropdown)
+        example_table = gr.Dataset(label="Examples",
+            samples_per_page=20,
+            samples=get_example_cases(include_experimental=False),
+            type="values",
+            components=example_components
         )
 
     with gr.Tab(i18n("预设管理")):
@@ -920,7 +1035,7 @@ with gr.Blocks(
 
     def on_example_click(example):
         print(f"Example clicked: ({len(example)} values) = {example!r}")
-        return (
+        updates = [
             gr.update(value=example[0]),
             gr.update(value=example[1]),
             gr.update(value=example[2]),
@@ -935,30 +1050,51 @@ with gr.Blocks(
             gr.update(value=example[11]),
             gr.update(value=example[12]),
             gr.update(value=example[13]),
-        )
+        ]
+        # v2.5: also restore the per-example language
+        if IS_V25:
+            updates.append(gr.update(value=example[14]))
+        return updates
 
     # click() event works on both desktop and mobile UI
-    example_table.click(on_example_click,
-                        inputs=[example_table],
-                        outputs=[prompt_audio,
+    example_outputs = [prompt_audio,
                                  emo_control_method,
                                  input_text_single,
                                  emo_upload,
                                  emo_weight,
                                  emo_text,
                                  vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8]
+    if IS_V25:
+        example_outputs.append(lang_dropdown)
+    example_table.click(on_example_click,
+                        inputs=[example_table],
+                        outputs=example_outputs
     )
 
-    def on_input_text_change(text, max_text_tokens_per_segment):
+    def on_input_text_change(text, max_text_tokens_per_segment, lang_choice):
         if text and len(text) > 0:
-            text_tokens_list = tts.tokenizer.tokenize(text)
-
-            segments = tts.tokenizer.split_segments(text_tokens_list, max_text_tokens_per_segment=int(max_text_tokens_per_segment))
-            data = []
-            for i, s in enumerate(segments):
-                segment_str = ''.join(s)
-                tokens_count = len(s)
-                data.append([i, segment_str, tokens_count])
+            if IS_V25:
+                lang_prefix = f'<|{(lang_choice or "ZH").lower()}|> '
+                segments = tts.split_text_by_tokens(
+                    text,
+                    int(max_text_tokens_per_segment),
+                    lang_prefix,
+                )
+                data = []
+                for i, segment_str in enumerate(segments):
+                    tokens_count = len(tts.tokenizer.encode(
+                        lang_prefix + segment_str,
+                        allowed_special='all',
+                    ))
+                    data.append([i, segment_str, tokens_count])
+            else:
+                text_tokens_list = tts.tokenizer.tokenize(text)
+                segments = tts.tokenizer.split_segments(text_tokens_list, max_text_tokens_per_segment=int(max_text_tokens_per_segment))
+                data = []
+                for i, s in enumerate(segments):
+                    segment_str = ''.join(s)
+                    tokens_count = len(s)
+                    data.append([i, segment_str, tokens_count])
             return {
                 segments_preview: gr.update(value=data, visible=True, type="array"),
             }
@@ -971,6 +1107,8 @@ with gr.Blocks(
     # 术语词汇表事件处理函数
     def on_add_glossary_term(term, reading_zh, reading_en):
         """添加术语到词汇表并自动保存"""
+        if IS_V25 or not hasattr(tts, 'normalizer'):
+            return gr.update()
         term = term.rstrip()
         reading_zh = reading_zh.rstrip()
         reading_en = reading_en.rstrip()
@@ -1051,7 +1189,7 @@ with gr.Blocks(
 
     def on_experimental_change(is_experimental, current_mode_index):
         # 切换情感控制选项
-        new_choices = EMO_CHOICES_ALL if is_experimental else EMO_CHOICES_OFFICIAL
+        new_choices = EMO_CHOICES_EXPERIMENTAL if is_experimental else EMO_CHOICES_OFFICIAL
         # if their current mode selection doesn't exist in new choices, reset to 0.
         # we don't verify that OLD index means the same in NEW list, since we KNOW it does.
         new_index = current_mode_index if current_mode_index < len(new_choices) else 0
@@ -1069,6 +1207,8 @@ with gr.Blocks(
 
     def on_glossary_checkbox_change(is_enabled):
         """控制术语词汇表的可见性"""
+        if IS_V25 or not hasattr(tts, 'normalizer'):
+            return gr.update(visible=False)
         tts.normalizer.enable_glossary = is_enabled
         return gr.update(visible=is_enabled)
 
@@ -1080,15 +1220,22 @@ with gr.Blocks(
 
     input_text_single.change(
         on_input_text_change,
-        inputs=[input_text_single, max_text_tokens_per_segment],
+        inputs=[input_text_single, max_text_tokens_per_segment, lang_dropdown],
         outputs=[segments_preview]
     )
 
     max_text_tokens_per_segment.change(
         on_input_text_change,
-        inputs=[input_text_single, max_text_tokens_per_segment],
+        inputs=[input_text_single, max_text_tokens_per_segment, lang_dropdown],
         outputs=[segments_preview]
     )
+
+    if IS_V25:
+        lang_dropdown.change(
+            on_input_text_change,
+            inputs=[input_text_single, max_text_tokens_per_segment, lang_dropdown],
+            outputs=[segments_preview]
+        )
 
     prompt_audio.upload(update_prompt_audio,
                          inputs=[],
@@ -1102,6 +1249,8 @@ with gr.Blocks(
 
     def on_demo_load():
         """页面加载时重新加载glossary数据并刷新预设列表"""
+        if IS_V25 or not hasattr(tts, 'normalizer'):
+            return (gr.update(), *refresh_preset_choices())
         try:
             tts.normalizer.load_glossary_from_yaml(tts.glossary_path)
         except Exception as e:
@@ -1234,10 +1383,13 @@ with gr.Blocks(
     )
 
     gen_button.click(gen_single,
-                     inputs=[emo_control_method,prompt_audio, input_text_single, emo_upload, emo_weight,
+                     inputs=[emo_control_method,prompt_audio, input_text_single,
+                            lang_dropdown,
+                            emo_upload, emo_weight,
                             vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
                              emo_text,emo_random,
                              max_text_tokens_per_segment,
+                             duration_factor,
                              *advanced_params,
                      ],
                      outputs=[output_audio])
@@ -1246,4 +1398,4 @@ with gr.Blocks(
 
 if __name__ == "__main__":
     demo.queue(20)
-    demo.launch(server_name=cmd_args.host, server_port=cmd_args.port)
+    demo.launch(server_name=cmd_args.host, server_port=cmd_args.port,share=cmd_args.share)

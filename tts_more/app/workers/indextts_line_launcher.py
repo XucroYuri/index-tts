@@ -48,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
         use_fp16=bool(args.fp16) if args.fp16 is not None else False,
         use_deepspeed=bool(args.deepspeed) if args.deepspeed is not None else False,
         use_cuda_kernel=bool(args.cuda_kernel) if args.cuda_kernel is not None else False,
+        # The worker exposes emotion-from-text, which needs QwenEmotion loaded.
+        use_qwen_emo=True,
     )
     emo_vector = _emotion_vector(args.emotion_vector)
     if emo_vector is not None:
